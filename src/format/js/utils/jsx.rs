@@ -29,6 +29,14 @@ pub(crate) fn ends_with_edge_whitespace(word: &[u8]) -> bool {
     matches!(word.last(), Some(0x0B | 0x0C | 0x80..)) && edge_whitespace_len_back(word) != 0
 }
 
+/// True if `line` has nothing but spaces, tabs and the characters of [`starts_with_edge_whitespace`].
+pub(crate) fn is_all_edge_whitespace(mut line: &[u8]) -> bool {
+    while let len @ 1.. = edge_whitespace_len(line) {
+        line = line.get(len..).unwrap_or_default();
+    }
+    line.is_empty()
+}
+
 #[inline(never)]
 fn edge_whitespace_len(word: &[u8]) -> usize {
     match *word {

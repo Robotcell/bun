@@ -2843,6 +2843,215 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  describe("JSX text that Prettier makes another text", () => {
+    // Babel, which Prettier goes by, drops the spaces and tabs at the start and at the end of each line of a JSX text.
+    // Bun, esbuild and TypeScript drop all of ECMAScript's WhiteSpace there, such as U+3000 and U+00A0, and end a
+    // line at U+2028 too. So where Prettier 3.9.9 adds or removes a line break next to such a character, the element
+    // has other children afterwards. Bun leaves what the text has next to it: nothing, a space or a line break.
+    const long = `{author === "user" ? "written by the user" : "written by the assistant"}`;
+    const text = "some long text that goes on and on and on and on and on and on and on and on and on";
+    const words = "aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa aaaaa";
+    const a94 = Buffer.alloc(94, "a").toString();
+    /** `x = (<tag>..</tag>);` with each of `lines` on a line of its own. */
+    const broken = (lines: string[], [open, close] = ["<p>", "</p>"]) =>
+      `x = (\n  ${open}\n${lines.map(line => `    ${line}\n`).join("")}  ${close}\n);\n`;
+
+    const transpiler = new Bun.Transpiler({
+      loader: "tsx",
+      tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "h", jsxFragmentFactory: "null" } },
+    });
+    /** The children of the element that `code` assigns to `x`, as Bun's own transform has them, in one string. */
+    function childrenOf(code: string) {
+      const h = (_tag: unknown, _props: unknown, ...children: unknown[]) => ({
+        children: children.map(child => (typeof child === "string" ? child : JSON.stringify(child))).join(""),
+      });
+      const names = ["h", "author", "goal", "a", "b"];
+      const run = new Function(...names, `var x; ${transpiler.transformSync(code)}; return x.children;`);
+      // What Prettier does to spaces and tabs is not the point here.
+      return run(h, "user", { name: 1 }, 2, 3).replace(/[ \t]+/g, " ");
+    }
+
+    // Each row is the text, Bun's output and Prettier's output.
+    test.each([
+      // Prettier adds a line break after or before the character.
+      [
+        `x = <p>${long}\u3000{"edited"}</p>;\n`,
+        broken([`${long}\u3000{`, `  "edited"`, `}`]),
+        broken([`${long}\u3000`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}\u00a0{"edited"}</p>;\n`,
+        broken([`${long}\u00a0{`, `  "edited"`, `}`]),
+        broken([`${long}\u00a0`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}\u2003{"edited"}</p>;\n`,
+        broken([`${long}\u2003{`, `  "edited"`, `}`]),
+        broken([`${long}\u2003`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}\ufeff{"edited"}</p>;\n`,
+        broken([`${long}\ufeff{`, `  "edited"`, `}`]),
+        broken([`${long}\ufeff`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}\v{"edited"}</p>;\n`,
+        broken([`${long}\v{`, `  "edited"`, `}`]),
+        broken([`${long}\v`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}\f{"edited"}</p>;\n`,
+        broken([`${long}\f{`, `  "edited"`, `}`]),
+        broken([`${long}\f`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>\u3000${long}{"edited"}</p>;\n`,
+        `x = (\n  <p>\u3000${long}\n    {"edited"}\n  </p>\n);\n`,
+        broken([`\u3000${long}`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}{"edited"}\u3000</p>;\n`,
+        `x = (\n  <p>\n    ${long}\n    {"edited"}\u3000</p>\n);\n`,
+        broken([long, `{"edited"}\u3000`]),
+      ],
+      [
+        `x = <p>\u3000${text}</p>;\n`,
+        `x = (\n  <p>\u3000${text.slice(0, -10)}\n    on and on\n  </p>\n);\n`,
+        broken([`\u3000${text.slice(0, -10)}`, "on and on"]),
+      ],
+      [
+        `x = <p>${text}\u3000</p>;\n`,
+        `x = (\n  <p>\n    ${text.slice(0, -7)}\n    and on\u3000</p>\n);\n`,
+        broken([text.slice(0, -7), "and on\u3000"]),
+      ],
+      // js/unicode/nbsp-jsx.js of Prettier's tests
+      [`x = <p>\u00a0${a94}\u00a0</p>;\n`, `x = (\n  <p>\u00a0${a94}\u00a0</p>\n);\n`, broken([`\u00a0${a94}\u00a0`])],
+      [
+        `x = <p><b>a long element, a long element, a long element</b>\u3000<i>edited, edited, edited</i></p>;\n`,
+        broken(["<b>a long element, a long element, a long element</b>\u3000<i>", "  edited, edited, edited", "</i>"]),
+        broken(["<b>a long element, a long element, a long element</b>\u3000", "<i>edited, edited, edited</i>"]),
+      ],
+      [
+        `x = <p><br />\u3000text that is long enough to make the line break somewhere in here, yes</p>;\n`,
+        broken(["<br />\u3000text that is long enough to make the line break somewhere in here,", "yes"]),
+        broken(["<br />", "\u3000text that is long enough to make the line break somewhere in here, yes"]),
+      ],
+      [
+        `x = <p>${words} aaaa \u3000bbbbbbbb</p>;\n`,
+        broken([words, "aaaa \u3000bbbbbbbb"]),
+        broken([`${words} aaaa`, "\u3000bbbbbbbb"]),
+      ],
+      [
+        `x = <p>${long}{" "}\u3000{"edited"}</p>;\n`,
+        broken([long, `{" "}\u3000{"edited"}`]),
+        broken([`${long} \u3000`, `{"edited"}`]),
+      ],
+      // "snippet: #11" of jsx/whitespace of Prettier's tests
+      [
+        `x = <p>\n  Supprimer l\u2019objectif ${"padding ".repeat(6)}\u00ab\u00a0{goal.name}\u00a0\u00bb\u00a0?\n</p>;\n`,
+        broken([
+          `Supprimer l\u2019objectif ${"padding ".repeat(6).trim()}`,
+          "\u00ab\u00a0{goal.name}\u00a0\u00bb\u00a0?",
+        ]),
+        broken([`Supprimer l\u2019objectif ${"padding ".repeat(6)}\u00ab\u00a0`, "{goal.name}\u00a0\u00bb\u00a0?"]),
+      ],
+      // The text is two empty lines for all but Babel. Prettier adds a `{" "}`.
+      [
+        `x = <p>${long}\u2028 {"edited"}</p>;\n`,
+        broken([`${long}\u2028 {`, `  "edited"`, `}`]),
+        broken([`${long}\u2028{" "}`, `{"edited"}`]),
+      ],
+      // Prettier removes the line break after or before the character.
+      ["x = <p>\n  {a}\n  \u3000\n  {b}\n</p>;\n", broken(["{a}", "\u3000", "{b}"]), broken(["{a}\u3000{b}"])],
+      ["x = <p>\n  {a}\u3000\n  {b}\n</p>;\n", broken(["{a}\u3000", "{b}"]), broken(["{a}\u3000{b}"])],
+      ["x = <p>\n  {a}\n  \u3000{b}\n</p>;\n", broken(["{a}", "\u3000{b}"]), broken(["{a}\u3000{b}"])],
+      ["x = <p>\n  aaa\u3000\n  bbb\n</p>;\n", broken(["aaa\u3000", "bbb"]), "x = <p>aaa\u3000 bbb</p>;\n"],
+      ["x = <p>\n  \u3000text\n</p>;\n", broken(["\u3000text"]), "x = <p>\u3000text</p>;\n"],
+      ["x = <p>\n  text\u3000\n</p>;\n", broken(["text\u3000"]), "x = <p>text\u3000</p>;\n"],
+      ["x = <p>\n  \u3000\n</p>;\n", broken(["\u3000"]), "x = <p>\u3000</p>;\n"],
+      ["x = <>\n  \u00a0\n</>;\n", broken(["\u00a0"], ["<>", "</>"]), "x = <>\u00a0</>;\n"],
+      // What Prettier itself prints for `{a} \u3000{b}` and `{a}\u3000 {b}` that are too long.
+      [`x = <p>\n  {a}{" "}\n  \u3000{b}\n</p>;\n`, broken([`{a}{" "}`, "\u3000{b}"]), broken(["{a} \u3000{b}"])],
+      [`x = <p>\n  {a}\u3000\n  {" "}{b}\n</p>;\n`, broken(["{a}\u3000", `{" "}{b}`]), broken(["{a}\u3000 {b}"])],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(childrenOf(after)).toBe(childrenOf(before));
+      expect(childrenOf(byPrettier)).not.toBe(childrenOf(before));
+      const files = { "a.tsx": before, "b.tsx": after };
+      const result = await formatChecked(files, [], { reads: ["a.tsx", "b.tsx"] });
+      expect(result.files).toEqual({ "a.tsx": after, "b.tsx": after });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // TypeScript drops U+0085 and U+200B too. Bun's own transform keeps them, so its children are the same either way.
+    test.each([
+      [
+        `x = <p>${long}\u200b{"edited"}</p>;\n`,
+        broken([`${long}\u200b{`, `  "edited"`, `}`]),
+        broken([`${long}\u200b`, `{"edited"}`]),
+      ],
+      [
+        `x = <p>${long}\u0085{"edited"}</p>;\n`,
+        broken([`${long}\u0085{`, `  "edited"`, `}`]),
+        broken([`${long}\u0085`, `{"edited"}`]),
+      ],
+      ["x = <p>\n  {a}\u200b\n  {b}\n</p>;\n", broken(["{a}\u200b", "{b}"]), broken(["{a}\u200b{b}"])],
+      ["x = <p>\n  \u200b\n</p>;\n", broken(["\u200b"]), "x = <p>\u200b</p>;\n"],
+    ])("what only TypeScript drops: %j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      expect(childrenOf(after)).toBe(childrenOf(before));
+      const files = { "a.tsx": before, "b.tsx": after };
+      const result = await formatChecked(files, [], { reads: ["a.tsx", "b.tsx"] });
+      expect(result.files).toEqual({ "a.tsx": after, "b.tsx": after });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // Prettier's output is the same text for every transform, so it is Bun's output too.
+    test("what Prettier doesn't change stays the same", async () => {
+      const files = {
+        // What Prettier prints for the first row above: the character has been dropped since then.
+        "a.tsx": broken([`${long}\u3000`, `{"edited"}`]),
+        "b.tsx": broken(["{a}\u3000{b}"]),
+        "c.tsx": `x = (\n  <p>\n    ${words}\n    aaaa\u3000bbbbbbbb ccc\n  </p>\n);\n`,
+        "d.tsx": "x = <p>Supprimer l\u2019objectif \u00ab\u00a0{goal.name}\u00a0\u00bb\u00a0?</p>;\n",
+        "e.tsx": broken([`${long}\u3000{`, `  "edited"`, `}`], ["<fbt>", "</fbt>"]),
+        "f.tsx": "<p>\n  <span />\u3000{this.props.data.title}\u3000<span />\n</p>;\n",
+        "g.tsx": "x = <p>\u3000a\u3000 b\u3000</p>;\n",
+        "h.tsx": "x = <p>\u65e5\u672c\u8a9e\u3000\u65e5\u672c\u8a9e \u65e5\u672c\u8a9e</p>;\n",
+        // `{" "}` after the character keeps it from the end of the line.
+        "i.tsx": broken([`${long}\u3000{" "}`, `{"edited"}`]),
+      };
+      expect(await different(files, [])).toEqual([]);
+      // Spaces and tabs next to the character are one space, as everywhere else.
+      const result = await formatChecked({ "a.tsx": "x = <p>a\u3000 \t b</p>;\n" }, [], { reads: ["a.tsx"] });
+      expect(result.files).toEqual({ "a.tsx": "x = <p>a\u3000 b</p>;\n" });
+    });
+
+    test("in Markdown, MDX and Vue, from standard input and in oxfmt's flavor", async () => {
+      const [before, after] = [`x = <p>${long}\u3000{"edited"}</p>;\n`, broken([`${long}\u3000{`, `  "edited"`, `}`])];
+      const files = {
+        "a.md": "```tsx\n" + before + "```\n",
+        "a.mdx": `<p>${long}\u3000{"edited"}</p>\n`,
+        "a.vue": `<script setup lang="tsx">\n${before}</script>\n`,
+        "a.tsx": before,
+      };
+      const names = Object.keys(files);
+      const formatted = {
+        "a.md": "```tsx\n" + after + "```\n",
+        "a.mdx": after.slice("x = (\n".length, -");\n".length).replace(/^  /gm, ""),
+        "a.vue": `<script setup lang="tsx">\n${after}</script>\n`,
+        "a.tsx": after,
+      };
+      const [result, asOxfmt, piped] = await Promise.all([
+        formatChecked(files, [], { reads: names }),
+        formatChecked({ ...files, ".oxfmtrc.json": `{ "printWidth": 80 }` }, [], { reads: names }),
+        format({}, ["--stdin-filepath=a.tsx"], { stdin: before }),
+      ]);
+      expect(result.files).toEqual(formatted);
+      expect(asOxfmt.files).toEqual(formatted);
+      expect({ stdout: piped.raw, exitCode: piped.exitCode }).toEqual({ stdout: after, exitCode: 0 });
+    });
+  });
+
   describe("YAML whose values Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
     // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.

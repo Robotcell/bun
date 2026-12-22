@@ -4,8 +4,9 @@ use super::FormatJsxChild;
 use crate::cursor::with_jsx_children_marks;
 use crate::ir::element::{Group as GroupTag, GroupMode};
 use crate::js::utils::jsx::{
-    JsxRawSpace, JsxSpace, ends_with_edge_whitespace, has_line_break, is_jsx_whitespace,
-    is_meaningful_jsx_text, is_whitespace_jsx_expression, starts_with_edge_whitespace,
+    JsxRawSpace, JsxSpace, ends_with_edge_whitespace, has_line_break, is_all_edge_whitespace,
+    is_jsx_whitespace, is_meaningful_jsx_text, is_whitespace_jsx_expression,
+    starts_with_edge_whitespace,
 };
 use crate::js::utils::suppressed::FormatSuppressedNode;
 use crate::prelude::*;
@@ -143,18 +144,30 @@ fn is_joined_to_previous_child(text: &[u8], is_before_self_closing_element: bool
     })
 }
 
-/// The child before the one that [`Children::new`] is at.
+/// What the child after a text has to know about it.
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum Previous {
-    /// Text whose last word [`ends_with_edge_whitespace`], with no line break after it. The next child follows it
-    /// directly.
-    GluedText,
-    Other,
+enum TextEnd {
+    Free,
+    /// The last word [`ends_with_edge_whitespace`] and has no line break after it. The next child, or the closing tag,
+    /// follows directly. `keeps_space`: see [`keeps_space_at_end`].
+    Glued {
+        keeps_space: bool,
+    },
+}
+
+/// True if a space at the end of `text` is part of the child for every JSX transform. If the last of several lines
+/// is nothing but what one of them takes for whitespace, it drops the line.
+fn keeps_space_at_end(text: &[u8]) -> bool {
+    let mut lines = bun_core::strings::js_lines(text);
+    lines.next();
+    lines
+        .last()
+        .is_none_or(|last| !is_all_edge_whitespace(last))
 }
 
 /// True if `text` starts with a word that [`starts_with_edge_whitespace`], with no line break before it. The child
 /// before it then stays where it is.
-fn is_glued_to_previous_child(text: &[u8]) -> bool {
+fn follows_previous_child(text: &[u8]) -> bool {
     let (whitespace, rest) = split_leading_whitespace(text);
     starts_with_edge_whitespace(rest) && !has_line_break(whitespace)
 }
@@ -312,14 +325,13 @@ impl<'a, N: ChildNode> Children<'a, N> {
         true
     }
 
-    /// Returns what the next child has to know about this one.
-    fn push_text(&mut self, text: &'a [u8], next: Option<Child<'a, N>>) -> Previous {
+    fn push_text(&mut self, text: &'a [u8], next: Option<Child<'a, N>>) -> TextEnd {
         if !is_meaningful_jsx_text(text) {
             // Keep at most one empty line between two children.
             if bun_core::strings::split_crlf_lines(text).count() > 2 {
                 self.push_line(Separator::HardLine);
             }
-            return Previous::Other;
+            return TextEnd::Free;
         }
         self.meta.contains_text = true;
         let is_before_self_closing_element = next.is_some_and(Child::is_self_closing_element);
@@ -353,10 +365,20 @@ impl<'a, N: ChildNode> Children<'a, N> {
             self.push(Item::Word(word));
             rest = after_whitespace;
             if ends_with_edge_whitespace(word) || starts_with_edge_whitespace(rest) {
-                if self.push_beside_edge_whitespace(whitespace) && rest.is_empty() {
-                    return Previous::GluedText;
+                if !rest.is_empty() || has_line_break(whitespace) {
+                    self.push_beside_edge_whitespace(whitespace);
+                    continue;
                 }
-            } else if !rest.is_empty() {
+                // The end of the text. A space that is a child can be Prettier's `{" "}`.
+                let keeps_space = keeps_space_at_end(text);
+                if keeps_space && !whitespace.is_empty() && !self.is_mdx_block {
+                    self.push_line(Separator::JsxWhitespace);
+                    return TextEnd::Free;
+                }
+                self.push_beside_edge_whitespace(whitespace);
+                return TextEnd::Glued { keeps_space };
+            }
+            if !rest.is_empty() {
                 self.push_line(Separator::Line);
             } else if whitespace.is_empty() {
                 self.push_separator_no_whitespace(word, is_before_self_closing_element);
@@ -366,7 +388,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
                 self.push_line(Separator::JsxWhitespace);
             }
         }
-        Previous::Other
+        TextEnd::Free
     }
 
     fn push_node(&mut self, node: N, next: Option<Child<'a, N>>) {
@@ -404,29 +426,30 @@ impl<'a, N: ChildNode> Children<'a, N> {
 
         let mut expression_count = 0;
         let mut iter = iter.peekable();
-        let mut previous = Previous::Other;
+        let mut previous = TextEnd::Free;
         while let Some(child) = iter.next() {
             let next = iter.peek().copied();
             previous = match child {
                 Child::Text(text) => children.push_text(text, next),
-                // Prettier breaks the line after `{" "}`, and before it if the line is full.
+                // Prettier breaks the line after `{" "}`, which is before the word, or prints a space, which is dropped
+                // with the whitespace before it.
                 Child::Space(node)
-                    if previous == Previous::GluedText
-                        || matches!(next, Some(Child::Text(next)) if is_glued_to_previous_child(next)) =>
+                    if previous == (TextEnd::Glued { keeps_space: false })
+                        || matches!(next, Some(Child::Text(next)) if follows_previous_child(next)) =>
                 {
                     children.meta.contains_text = true;
                     children.push(Item::Node(node));
-                    Previous::Other
+                    TextEnd::Free
                 }
                 Child::Space(_) => children.push_text(b" ", next),
                 Child::Node(node) => {
                     expression_count += usize::from(node.is_expression_container());
                     children.push_node(node, next);
-                    Previous::Other
+                    TextEnd::Free
                 }
             };
         }
-        if previous == Previous::GluedText {
+        if previous != TextEnd::Free {
             children.meta.end = TagEdge::Glued;
         }
         children.meta.contains_multiple_expressions = expression_count > 1;
@@ -661,8 +684,9 @@ pub(super) fn format_children<'a>(
                 continue;
             }
             let is_last = index + 1 == parts.len();
-            let is_before_pinned_line = parts.get(index + 1).is_some_and(|it| it.is_empty_content())
-                && parts.get(index + 2) == Some(&Part::Separator(Separator::PinnedLine));
+            let is_before_pinned_line =
+                parts.get(index + 1).is_some_and(|it| it.is_empty_content())
+                    && parts.get(index + 2) == Some(&Part::Separator(Separator::PinnedLine));
             if is_last || is_after_line_break || is_before_pinned_line {
                 multiline.write_content(&JsxRawSpace, f);
                 continue;
@@ -759,7 +783,8 @@ impl MultilineBuilder {
         edges: (TagEdge, TagEdge),
         f: &mut Formatter<'_>,
     ) -> FormatMultilineChildren {
-        if self.layout == MultilineLayout::Fill {
+        let is_last_item_open = self.layout == MultilineLayout::Fill && edges.1 == TagEdge::Glued;
+        if self.layout == MultilineLayout::Fill && !is_last_item_open {
             self.result.push(FormatElement::Tag(Tag::EndEntry));
         }
         let elements = f.intern_slice(&self.result);
@@ -769,6 +794,7 @@ impl MultilineBuilder {
             elements,
             element,
             edges,
+            is_last_item_open,
         }
     }
 }
@@ -779,39 +805,83 @@ pub(super) struct FormatMultilineChildren {
     /// The start of the element that owns the children.
     element: u32,
     edges: (TagEdge, TagEdge),
+    /// The last item of the fill has no end yet: the closing tag follows the last child directly, and is written into
+    /// the item. An item is measured up to its end if the line was broken before it because the line was full, and up
+    /// to the next line break if the line break is the source's. With the tag in the item, both measure the same.
+    is_last_item_open: bool,
 }
 
 impl FormatMultilineChildren {
-    /// Prettier's `content`.
-    pub(super) fn fmt_content(&self, f: &mut Formatter<'_>) {
-        let (start, end) = match self.layout {
-            MultilineLayout::Fill => (Tag::StartFill, Tag::EndFill),
-            MultilineLayout::OnePerLine => (
-                Tag::StartGroup(GroupTag::new().with_mode(GroupMode::Expand)),
-                Tag::EndGroup,
-            ),
+    /// Prettier's `content`, up to where the closing tag goes if `is_last_item_open`.
+    fn write_start(&self, f: &mut Formatter<'_>) {
+        let start = match self.layout {
+            MultilineLayout::Fill => Tag::StartFill,
+            MultilineLayout::OnePerLine => {
+                Tag::StartGroup(GroupTag::new().with_mode(GroupMode::Expand))
+            }
         };
         f.write_element(FormatElement::Tag(start));
         if let Some(elements) = self.elements {
             f.write_element(elements);
         }
-        f.write_element(FormatElement::Tag(end));
+    }
+
+    fn write_end(&self, f: &mut Formatter<'_>) {
+        if self.is_last_item_open {
+            f.write_element(FormatElement::Tag(Tag::EndEntry));
+        }
+        f.write_element(FormatElement::Tag(match self.layout {
+            MultilineLayout::Fill => Tag::EndFill,
+            MultilineLayout::OnePerLine => Tag::EndGroup,
+        }));
+    }
+
+    /// Prettier's `content`.
+    pub(super) fn fmt_content(&self, f: &mut Formatter<'_>) {
+        self.write_start(f);
+        self.write_end(f);
+    }
+
+    /// The children and the closing tag after them.
+    pub(super) fn with_closing_tag<'c, 'a>(
+        &'c self,
+        closing_tag: &'c dyn Format<'a>,
+    ) -> FormatMultilineChildrenAndClosingTag<'c, 'a> {
+        FormatMultilineChildrenAndClosingTag {
+            children: self,
+            closing_tag,
+        }
     }
 }
 
-impl<'a> Format<'a> for FormatMultilineChildren {
+pub(super) struct FormatMultilineChildrenAndClosingTag<'c, 'a> {
+    children: &'c FormatMultilineChildren,
+    closing_tag: &'c dyn Format<'a>,
+}
+
+impl<'a> Format<'a> for FormatMultilineChildrenAndClosingTag<'_, 'a> {
     fn fmt(&self, f: &mut Formatter<'a>) {
-        if self.elements.is_none() {
+        let (children, closing_tag) = (self.children, self.closing_tag);
+        if children.elements.is_none() {
             // The line break after the opening tag and the one before the closing tag.
-            return write!(f, [hard_line_break(), empty_line()]);
+            return write!(f, [hard_line_break(), empty_line(), closing_tag]);
         }
-        let format_inner = format_with(|f| self.fmt_content(f));
-        let format_inner = format_with(|f| {
-            with_jsx_children_marks(self.element, false, f, |f| format_inner.fmt(f))
+        let format_inner = format_with(|f| match children.is_last_item_open {
+            false => {
+                with_jsx_children_marks(children.element, false, f, |f| children.fmt_content(f))
+            }
+            true => {
+                with_jsx_children_marks(children.element, false, f, |f| children.write_start(f));
+                closing_tag.fmt(f);
+                children.write_end(f);
+            }
         });
-        match self.edges {
+        match children.edges {
             (TagEdge::Free, TagEdge::Free) => write!(f, block_indent(&format_inner)),
             edges => write_between_tags(&format_inner, edges, false, f),
+        }
+        if !children.is_last_item_open {
+            closing_tag.fmt(f);
         }
     }
 }

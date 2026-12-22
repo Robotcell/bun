@@ -1188,8 +1188,14 @@ pub fn is_same_program_for_tests(path: &[u8], before: &[u8], after: &[u8]) -> bo
                 Summary::InArena(hir) => (hir.has_errors, Program::new(&**hir, after, atoms)),
             };
             !has_errors
-                && bun_format::verify::compare(file, program, &tree, &resolved.options, &mut scratch)
-                    .is_ok()
+                && bun_format::verify::compare(
+                    file,
+                    program,
+                    &tree,
+                    &resolved.options,
+                    &mut scratch,
+                )
+                .is_ok()
         })
     })
 }

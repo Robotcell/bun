@@ -2584,9 +2584,7 @@ impl JsxReading {
             JsxReading::Babel => {
                 bun_core::strings::index_of_any(text, b"\r\n").map(|at| (at as usize, 1))
             }
-            JsxReading::Bun | JsxReading::TypeScript => {
-                bun_core::strings::find_js_line_break(text)
-            }
+            JsxReading::Bun | JsxReading::TypeScript => bun_core::strings::find_js_line_break(text),
         };
         match line_break {
             Some((at, len)) => (
@@ -2679,7 +2677,12 @@ impl<'p> JsxChildren<'p> {
 
     /// `line` without the whitespace at its start, or at its end if `at_end`, if that end `is_trimmed`.
     #[optimize(size)]
-    fn without_whitespace(&mut self, mut line: &'p [u8], is_trimmed: bool, at_end: bool) -> &'p [u8] {
+    fn without_whitespace(
+        &mut self,
+        mut line: &'p [u8],
+        is_trimmed: bool,
+        at_end: bool,
+    ) -> &'p [u8] {
         if !is_trimmed {
             return line;
         }

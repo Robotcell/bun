@@ -165,9 +165,10 @@ impl<'a> AnyJsxTagWithChildren<'a> {
                         );
                     }
                     FormatChildrenResult::ForceMultiline(multiline) => {
+                        let children_and_closing = multiline.with_closing_tag(&format_closing);
                         write!(
                             f,
-                            group(&format_args!(format_opening, multiline, format_closing))
+                            group(&format_args!(format_opening, children_and_closing))
                         );
                     }
                     FormatChildrenResult::BestFitting {
@@ -175,14 +176,13 @@ impl<'a> AnyJsxTagWithChildren<'a> {
                         expanded_children,
                     } => {
                         let format_closing = format_closing.memoized();
+                        let children_and_closing =
+                            expanded_children.with_closing_tag(&format_closing);
                         write!(
                             f,
                             best_fitting![
                                 group(&format_args!(format_opening, flat_children, format_closing)),
-                                group(&format_args!(
-                                    format_opening,
-                                    expanded_children, format_closing
-                                ))
+                                group(&format_args!(format_opening, children_and_closing))
                             ]
                         );
                     }
