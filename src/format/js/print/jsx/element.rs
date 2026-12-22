@@ -6,7 +6,7 @@ use crate::js::format::format_node;
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::print::class::dangling_comments_with_marker;
 use crate::js::print::flow::is_match_expression_case;
-use crate::js::utils::jsx::WrapState;
+use crate::js::utils::jsx::{WrapState, is_meaningful_jsx_text};
 use crate::js::utils::suppressed::FormatSuppressedNode;
 use crate::prelude::*;
 use crate::{best_fitting, format_args, write};
@@ -100,11 +100,16 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         }
     }
 
-    fn layout(&self) -> ElementLayout<'a> {
+    fn layout(&self, f: &Formatter<'a>) -> ElementLayout<'a> {
         let mut children = self.jsx.children_with_whitespace();
         match (children.next(), children.next()) {
             (None, _) if !self.jsx.is_fragment() => ElementLayout::NoChildren,
-            (Some(JsxChild::Whitespace(_)), None) if !self.jsx.is_fragment() => {
+            // Prettier prints `<a></a>` for text that the parser drops. `children_with_whitespace` also has what only
+            // some JSX transforms drop, such as a no-break space on a line of its own, which Babel keeps.
+            (Some(JsxChild::Whitespace(span)), None)
+                if !self.jsx.is_fragment()
+                    && !is_meaningful_jsx_text(f.source_text().text_for(&span)) =>
+            {
                 ElementLayout::NoChildren
             }
             (Some(JsxChild::Expr(child)), None)
@@ -127,7 +132,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         let format_opening = format_with(|f| self.fmt_opening(f));
         let format_closing = format_with(|f| self.fmt_closing(f));
 
-        match self.layout() {
+        match self.layout(f) {
             ElementLayout::NoChildren => write!(f, [format_opening, format_closing]),
             ElementLayout::Template(expression) => {
                 write!(

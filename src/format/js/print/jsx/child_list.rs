@@ -4,12 +4,12 @@ use super::FormatJsxChild;
 use crate::cursor::with_jsx_children_marks;
 use crate::ir::element::{Group as GroupTag, GroupMode};
 use crate::js::utils::jsx::{
-    JsxRawSpace, JsxSpace, has_line_break, is_jsx_whitespace, is_meaningful_jsx_text,
-    is_whitespace_jsx_expression,
+    JsxRawSpace, JsxSpace, ends_with_edge_whitespace, has_line_break, is_jsx_whitespace,
+    is_meaningful_jsx_text, is_whitespace_jsx_expression, starts_with_edge_whitespace,
 };
 use crate::js::utils::suppressed::FormatSuppressedNode;
 use crate::prelude::*;
-use crate::write;
+use crate::{format_args, write};
 use smallvec::SmallVec;
 
 /// The separators that can appear between two children.
@@ -20,6 +20,15 @@ pub(crate) enum Separator {
     Line,
     SoftLine,
     HardLine,
+    /// The line break that the source has next to a word that [`starts_with_edge_whitespace`] or ends with it. It's
+    /// never merged with another separator.
+    PinnedLine,
+}
+
+impl Separator {
+    fn is_hard_line(self) -> bool {
+        matches!(self, Separator::HardLine | Separator::PinnedLine)
+    }
 }
 
 impl<'a> Format<'a> for Separator {
@@ -28,14 +37,14 @@ impl<'a> Format<'a> for Separator {
             Separator::JsxWhitespace => JsxSpace.fmt(f),
             Separator::Line => soft_line_break_or_space().fmt(f),
             Separator::SoftLine => soft_line_break().fmt(f),
-            Separator::HardLine => hard_line_break().fmt(f),
+            Separator::HardLine | Separator::PinnedLine => hard_line_break().fmt(f),
         }
     }
 }
 
 #[derive(Copy, Clone)]
 pub(crate) enum Item<'a, N> {
-    /// One word of a text.
+    /// One word of a text, or the space next to a word of [`ChildrenMeta::has_edge_whitespace`].
     Word(&'a [u8]),
     /// An element, or something in braces.
     Node(N),
@@ -90,16 +99,26 @@ impl Part {
     }
 }
 
-/// A child as ESTree has it, after `{" "}` has been turned into text.
+/// A child as ESTree has it.
 #[derive(Copy, Clone)]
 pub(crate) enum Child<'a, N> {
     Text(&'a [u8]),
     Node(N),
+    /// `{" "}`, which Prettier turns into the text ` `.
+    Space(N),
 }
 
-impl<N: ChildNode> Child<'_, N> {
+impl<'a, N: ChildNode> Child<'a, N> {
     fn is_self_closing_element(self) -> bool {
         matches!(self, Child::Node(node) if node.is_self_closing_element())
+    }
+
+    fn text(self) -> Option<&'a [u8]> {
+        match self {
+            Child::Text(text) => Some(text),
+            Child::Space(_) => Some(b" "),
+            Child::Node(_) => None,
+        }
     }
 }
 
@@ -124,6 +143,22 @@ fn is_joined_to_previous_child(text: &[u8], is_before_self_closing_element: bool
     })
 }
 
+/// The child before the one that [`Children::new`] is at.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Previous {
+    /// Text whose last word [`ends_with_edge_whitespace`], with no line break after it. The next child follows it
+    /// directly.
+    GluedText,
+    Other,
+}
+
+/// True if `text` starts with a word that [`starts_with_edge_whitespace`], with no line break before it. The child
+/// before it then stays where it is.
+fn is_glued_to_previous_child(text: &[u8]) -> bool {
+    let (whitespace, rest) = split_leading_whitespace(text);
+    starts_with_edge_whitespace(rest) && !has_line_break(whitespace)
+}
+
 fn split_leading_whitespace(text: &[u8]) -> (&[u8], &[u8]) {
     text.split_at(text.iter().take_while(|b| is_jsx_whitespace(**b)).count())
 }
@@ -140,6 +175,58 @@ pub(crate) struct ChildrenMeta {
     pub(crate) contains_multiple_expressions: bool,
     /// Has `{" "}`, or text that isn't just whitespace with a line break.
     pub(crate) contains_text: bool,
+    /// A word [`starts_with_edge_whitespace`] or ends with it. What the source has next to that end of the word, the
+    /// output has there too: nothing, spaces and tabs, or a line break.
+    pub(crate) has_edge_whitespace: bool,
+    /// What is between the opening tag and the first child.
+    pub(crate) start: TagEdge,
+    /// What is between the last child and the closing tag.
+    pub(crate) end: TagEdge,
+}
+
+/// What is between a tag and the child next to it.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub(crate) enum TagEdge {
+    /// Whatever fits.
+    #[default]
+    Free,
+    /// Nothing: the child is a word that [`starts_with_edge_whitespace`] or ends with it at this end, and the source
+    /// has no line break there.
+    Glued,
+    /// A line break: the source has one next to such a word.
+    Pinned,
+}
+
+/// The line break of `block_indent`, or of `soft_block_indent` if `is_soft`, at one end of the children.
+struct LineAtTagEdge(TagEdge, bool);
+
+impl<'a> Format<'a> for LineAtTagEdge {
+    fn fmt(&self, f: &mut Formatter<'a>) {
+        match *self {
+            LineAtTagEdge(TagEdge::Glued, _) => {}
+            LineAtTagEdge(TagEdge::Free, true) => soft_line_break().fmt(f),
+            LineAtTagEdge(TagEdge::Free | TagEdge::Pinned, _) => hard_line_break().fmt(f),
+        }
+    }
+}
+
+/// `content` between the tags of an element: `block_indent`, or `soft_block_indent` if `is_soft`, without the line
+/// break at an end that is [`TagEdge::Glued`]. Prettier breaks the line there, after which a transform other than
+/// Babel's drops the character at that end of the text.
+#[cold]
+fn write_between_tags<'a>(
+    content: &dyn Format<'a>,
+    (start, end): (TagEdge, TagEdge),
+    is_soft: bool,
+    f: &mut Formatter<'a>,
+) {
+    write!(
+        f,
+        [
+            indent(&format_args!(LineAtTagEdge(start, is_soft), content)),
+            LineAtTagEdge(end, is_soft)
+        ]
+    );
 }
 
 /// Prettier's `printJsxChildren`, before anything is formatted.
@@ -207,19 +294,43 @@ impl<'a, N: ChildNode> Children<'a, N> {
         });
     }
 
-    fn push_text(&mut self, text: &'a [u8], next: Option<Child<'a, N>>) {
+    /// Writes what is between two children of which one is a word that [`starts_with_edge_whitespace`], or ends with
+    /// it, at this end: what the source has there. A line break stays a line break, spaces and tabs become a space at
+    /// which the line doesn't break, and nothing stays nothing. Returns false for the line break.
+    ///
+    /// Prettier breaks the line at any whitespace, and between a word and a node. A transform other than Babel's then
+    /// drops the character that is first or last on its line, or keeps one that it dropped before.
+    fn push_beside_edge_whitespace(&mut self, whitespace: &[u8]) -> bool {
+        self.meta.has_edge_whitespace = true;
+        if has_line_break(whitespace) {
+            self.push_line(Separator::PinnedLine);
+            return false;
+        }
+        if !whitespace.is_empty() {
+            self.push(Item::Word(b" "));
+        }
+        true
+    }
+
+    /// Returns what the next child has to know about this one.
+    fn push_text(&mut self, text: &'a [u8], next: Option<Child<'a, N>>) -> Previous {
         if !is_meaningful_jsx_text(text) {
             // Keep at most one empty line between two children.
             if bun_core::strings::split_crlf_lines(text).count() > 2 {
                 self.push_line(Separator::HardLine);
             }
-            return;
+            return Previous::Other;
         }
         self.meta.contains_text = true;
         let is_before_self_closing_element = next.is_some_and(Child::is_self_closing_element);
 
         let (leading_whitespace, mut rest) = split_leading_whitespace(text);
-        if !leading_whitespace.is_empty() {
+        if starts_with_edge_whitespace(rest) {
+            let is_first_child = self.items.is_empty() && self.parts.len() == 1;
+            if self.push_beside_edge_whitespace(leading_whitespace) && is_first_child {
+                self.meta.start = TagEdge::Glued;
+            }
+        } else if !leading_whitespace.is_empty() {
             match has_line_break(leading_whitespace) {
                 true if self.flavor == Flavor::Oxfmt && !self.is_facebook_translation_tag => self
                     .push_line(
@@ -241,7 +352,11 @@ impl<'a, N: ChildNode> Children<'a, N> {
             let (whitespace, after_whitespace) = split_leading_whitespace(after_word);
             self.push(Item::Word(word));
             rest = after_whitespace;
-            if !rest.is_empty() {
+            if ends_with_edge_whitespace(word) || starts_with_edge_whitespace(rest) {
+                if self.push_beside_edge_whitespace(whitespace) && rest.is_empty() {
+                    return Previous::GluedText;
+                }
+            } else if !rest.is_empty() {
                 self.push_line(Separator::Line);
             } else if whitespace.is_empty() {
                 self.push_separator_no_whitespace(word, is_before_self_closing_element);
@@ -251,6 +366,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
                 self.push_line(Separator::JsxWhitespace);
             }
         }
+        Previous::Other
     }
 
     fn push_node(&mut self, node: N, next: Option<Child<'a, N>>) {
@@ -258,10 +374,13 @@ impl<'a, N: ChildNode> Children<'a, N> {
             self.meta.contains_tag = true;
         }
         self.push(Item::Node(node));
-        match next {
-            Some(Child::Text(text)) if is_meaningful_jsx_text(text) => {
+        match next.and_then(Child::text) {
+            Some(text) if is_meaningful_jsx_text(text) => {
                 let first_word = split_first_word(split_leading_whitespace(text).1).0;
-                self.push_separator_no_whitespace(first_word, node.is_self_closing_element());
+                // What the source has between the node and such a word stays there: `push_text`.
+                if !starts_with_edge_whitespace(first_word) {
+                    self.push_separator_no_whitespace(first_word, node.is_self_closing_element());
+                }
             }
             _ => self.push_line(Separator::HardLine),
         }
@@ -285,19 +404,37 @@ impl<'a, N: ChildNode> Children<'a, N> {
 
         let mut expression_count = 0;
         let mut iter = iter.peekable();
+        let mut previous = Previous::Other;
         while let Some(child) = iter.next() {
             let next = iter.peek().copied();
-            match child {
+            previous = match child {
                 Child::Text(text) => children.push_text(text, next),
+                // Prettier breaks the line after `{" "}`, and before it if the line is full.
+                Child::Space(node)
+                    if previous == Previous::GluedText
+                        || matches!(next, Some(Child::Text(next)) if is_glued_to_previous_child(next)) =>
+                {
+                    children.meta.contains_text = true;
+                    children.push(Item::Node(node));
+                    Previous::Other
+                }
+                Child::Space(_) => children.push_text(b" ", next),
                 Child::Node(node) => {
                     expression_count += usize::from(node.is_expression_container());
                     children.push_node(node, next);
+                    Previous::Other
                 }
-            }
+            };
+        }
+        if previous == Previous::GluedText {
+            children.meta.end = TagEdge::Glued;
         }
         children.meta.contains_multiple_expressions = expression_count > 1;
-        children.parts =
-            without_redundant_separators(&children.parts, children.meta, children.is_mdx_block);
+        children.parts = without_redundant_separators(
+            &children.parts,
+            &mut children.meta,
+            children.is_mdx_block,
+        );
         children
     }
 
@@ -318,7 +455,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
 /// after the current one.
 fn without_redundant_separators(
     parts: &[Part],
-    meta: ChildrenMeta,
+    meta: &mut ChildrenMeta,
     is_mdx_block: bool,
 ) -> SmallVec<[Part; 32]> {
     use Separator::{HardLine, JsxWhitespace, SoftLine};
@@ -360,16 +497,24 @@ fn without_redundant_separators(
     }
     kept.reverse();
 
+    // The line break between a tag and the children stands for a `PinnedLine` at that end.
+    let pinned = Part::Separator(Separator::PinnedLine);
     let mut parts = &kept[..];
     while let [rest @ .., last] = parts
         && last.is_empty_content_or_any_line(is_mdx_block)
     {
+        if *last == pinned {
+            meta.end = TagEdge::Pinned;
+        }
         parts = rest;
     }
     while let [first, second, rest @ ..] = parts
         && first.is_empty_content_or_any_line(is_mdx_block)
         && second.is_empty_content_or_any_line(is_mdx_block)
     {
+        if *first == pinned || *second == pinned {
+            meta.start = TagEdge::Pinned;
+        }
         parts = rest;
     }
     SmallVec::from_slice(parts)
@@ -408,7 +553,7 @@ pub(super) fn format_children<'a>(
         jsx.children_with_whitespace().map(|child| match child {
             JsxChild::Whitespace(span) => Child::Text(source.text_for(&span)),
             JsxChild::Expr(e) if e.is_jsx_text() => Child::Text(e.text()),
-            JsxChild::Expr(e) if is_whitespace_jsx_expression(e, comments) => Child::Text(b" "),
+            JsxChild::Expr(e) if is_whitespace_jsx_expression(e, comments) => Child::Space(e),
             JsxChild::Expr(e) => Child::Node(e),
         }),
         jsx.tag().is_some_and(|tag| tag.text() == b"fbt"),
@@ -416,7 +561,12 @@ pub(super) fn format_children<'a>(
         f.options().flavor,
     );
     let meta = children.meta;
-    let mut forced_break = forced_break || meta.contains_tag || meta.contains_multiple_expressions;
+    let edges = (meta.start, meta.end);
+    let mut forced_break = forced_break
+        || meta.contains_tag
+        || meta.contains_multiple_expressions
+        || edges.0 == TagEdge::Pinned
+        || edges.1 == TagEdge::Pinned;
 
     if let [part] = children.parts[..]
         && let [item] = *children.items_of(part)
@@ -425,6 +575,7 @@ pub(super) fn format_children<'a>(
         return FormatChildrenResult::SingleChild(FormatSingleChild {
             item,
             forced_break,
+            edges,
             element: jsx.opening_span().start,
         });
     }
@@ -453,6 +604,16 @@ pub(super) fn format_children<'a>(
                             let word = text_without_whitespace(word);
                             flat.write(&word, f);
                             multiline.write_content(&word, f);
+                            continue;
+                        }
+                        // `{" "}` that stays next to a word: see `Children::new`.
+                        Item::Node(node)
+                            if meta.has_edge_whitespace
+                                && is_whitespace_jsx_expression(node, f.comments()) =>
+                        {
+                            is_after_ignore_comment = false;
+                            flat.write(&JsxRawSpace, f);
+                            multiline.write_content(&JsxRawSpace, f);
                             continue;
                         }
                         Item::Node(node) => FormatJsxChild(node),
@@ -485,7 +646,7 @@ pub(super) fn format_children<'a>(
         flat.write(&separator, f);
         let previous = |n: usize| index.checked_sub(n).and_then(|at| parts.get(at)).copied();
         let is_after_line_break = previous(1).is_some_and(Part::is_empty_content)
-            && previous(2) == Some(Part::Separator(Separator::HardLine));
+            && matches!(previous(2), Some(Part::Separator(line)) if line.is_hard_line());
         if separator == Separator::JsxWhitespace {
             is_after_ignore_comment = false;
             if index == 1 && previous(1).is_some_and(Part::is_empty_content) {
@@ -500,12 +661,14 @@ pub(super) fn format_children<'a>(
                 continue;
             }
             let is_last = index + 1 == parts.len();
-            if is_last || is_after_line_break {
+            let is_before_pinned_line = parts.get(index + 1).is_some_and(|it| it.is_empty_content())
+                && parts.get(index + 2) == Some(&Part::Separator(Separator::PinnedLine));
+            if is_last || is_after_line_break || is_before_pinned_line {
                 multiline.write_content(&JsxRawSpace, f);
                 continue;
             }
         }
-        if separator == Separator::HardLine {
+        if separator.is_hard_line() {
             forced_break = true;
             flat.disabled = true;
         }
@@ -523,7 +686,7 @@ pub(super) fn format_children<'a>(
     }
 
     let flat_children = flat.finish(f);
-    let expanded_children = multiline.finish(jsx.opening_span().start, f);
+    let expanded_children = multiline.finish(jsx.opening_span().start, edges, f);
     match forced_break {
         true => FormatChildrenResult::ForceMultiline(expanded_children),
         false => FormatChildrenResult::BestFitting {
@@ -590,7 +753,12 @@ impl MultilineBuilder {
         }
     }
 
-    fn finish(mut self, element: u32, f: &mut Formatter<'_>) -> FormatMultilineChildren {
+    fn finish(
+        mut self,
+        element: u32,
+        edges: (TagEdge, TagEdge),
+        f: &mut Formatter<'_>,
+    ) -> FormatMultilineChildren {
         if self.layout == MultilineLayout::Fill {
             self.result.push(FormatElement::Tag(Tag::EndEntry));
         }
@@ -600,6 +768,7 @@ impl MultilineBuilder {
             layout: self.layout,
             elements,
             element,
+            edges,
         }
     }
 }
@@ -609,6 +778,7 @@ pub(super) struct FormatMultilineChildren {
     elements: Option<FormatElement>,
     /// The start of the element that owns the children.
     element: u32,
+    edges: (TagEdge, TagEdge),
 }
 
 impl FormatMultilineChildren {
@@ -639,7 +809,10 @@ impl<'a> Format<'a> for FormatMultilineChildren {
         let format_inner = format_with(|f| {
             with_jsx_children_marks(self.element, false, f, |f| format_inner.fmt(f))
         });
-        write!(f, block_indent(&format_inner));
+        match self.edges {
+            (TagEdge::Free, TagEdge::Free) => write!(f, block_indent(&format_inner)),
+            edges => write_between_tags(&format_inner, edges, false, f),
+        }
     }
 }
 
@@ -685,6 +858,7 @@ impl<'a> Format<'a> for FormatFlatChildren {
 pub(super) struct FormatSingleChild<'a> {
     item: Item<'a, Expr<'a>>,
     forced_break: bool,
+    edges: (TagEdge, TagEdge),
     /// The start of the element that owns the child.
     element: u32,
 }
@@ -697,9 +871,10 @@ impl<'a> Format<'a> for FormatSingleChild<'a> {
                 Item::Node(node) => FormatJsxChild(node).fmt(f),
             });
         });
-        match self.forced_break {
-            true => write!(f, block_indent(&format_inner)),
-            false => write!(f, soft_block_indent(&format_inner)),
+        match (self.forced_break, self.edges) {
+            (true, (TagEdge::Free, TagEdge::Free)) => write!(f, block_indent(&format_inner)),
+            (false, (TagEdge::Free, TagEdge::Free)) => write!(f, soft_block_indent(&format_inner)),
+            (forced_break, edges) => write_between_tags(&format_inner, edges, !forced_break, f),
         }
     }
 }
